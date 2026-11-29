@@ -46,3 +46,28 @@ def test_z3_lighting_goes_through_liquidctl_external_channel():
     driver.set_color.assert_called_once_with("external", "super-fixed", [(20, 40, 80)] * 30)
     assert not device.write_lighting_frame("ring", [(255, 0, 0)])
     driver.set_color.assert_called_once()
+
+
+def test_z3_lcd_switch_ignores_success_from_a_different_command():
+    device = KrakenDevice()
+    unrelated_success = [0x33, 0x01] + [0] * 12 + [1]
+    actual_rejection = [0x39, 0x01] + [0] * 13
+    driver = Mock(_ok_lcd_reply_check_installed=False)
+    driver._write_then_read.return_value = unrelated_success
+    driver._read_until_first_match.side_effect = lambda parsers: parsers[b"\x39\x01"](
+        actual_rejection
+    )
+    device._install_z3_lcd_reply_check(driver)
+
+    assert driver._write_then_read([0x38, 0x01, 0x04, 0]) == actual_rejection
+
+
+def test_z3_lcd_reply_check_leaves_non_lcd_exchanges_alone():
+    device = KrakenDevice()
+    driver = Mock(_ok_lcd_reply_check_installed=False)
+    reply = [0x75, 0x01] + [0] * 13
+    driver._write_then_read.return_value = reply
+    device._install_z3_lcd_reply_check(driver)
+
+    assert driver._write_then_read([0x74, 0x01]) == reply
+    driver._read_until_first_match.assert_not_called()

@@ -435,6 +435,46 @@ class KrakenDevice:
             logging.getLogger(_DRIVER_LOGGER_NAME).addHandler(self._bucket_watcher)
         return self._bucket_watcher
 
+    def _install_z3_lcd_reply_check(self, dev: Any) -> None:
+        """Match LCD request/reply pairs on the Kraken Z53/Z63/Z73."""
+        if getattr(dev, "_ok_lcd_reply_check_installed", False):
+            return
+        if not all(hasattr(dev, name) for name in ("_write_then_read", "_read_until_first_match")):
+            return
+        exchange = dev._write_then_read
+        # Observed HID pairs for bucket query/setup, transfer and display switch.
+        replies = {
+            (0x30, 0x04): b"\x31\x04",
+            (0x32, 0x01): b"\x33\x01",
+            (0x36, 0x01): b"\x37\x01",
+            (0x36, 0x02): b"\x37\x02",
+            (0x36, 0x03): b"\x37\x03",
+            (0x38, 0x01): b"\x39\x01",
+        }
+
+        def checked_exchange(command):
+            expected = replies.get(tuple(command[:2]))
+            reply = exchange(command)
+            if expected is None or (len(reply) >= 15 and bytes(reply[:2]) == expected):
+                return reply
+            received = bytes(reply[:2])
+            # Static uploads send transfer-end without reading its reply.
+            # That expected extra acknowledgement should not flood the log.
+            normal_transfer_end = received == b"\x37\x02" and expected == b"\x39\x01"
+            logger.log(
+                logging.DEBUG if normal_transfer_end else logging.WARNING,
+                "Kraken Z LCD: ignoring HID reply %s while waiting for %s",
+                received.hex(),
+                expected.hex(),
+            )
+            reply = dev._read_until_first_match({expected: lambda msg: msg})
+            if len(reply) < 15:
+                raise AssertionError("missing messages (truncated Kraken Z LCD reply)")
+            return reply
+
+        dev._write_then_read = checked_exchange
+        dev._ok_lcd_reply_check_installed = True
+
     def _install_lcd_switch_guard(self, dev: Any) -> None:
         """Wrap the driver's bucket setup/switch so a bad frame never displays.
 
@@ -559,6 +599,8 @@ class KrakenDevice:
             # Fresh handles: let the hwmon path prove itself again (a udev rule
             # may have been installed since).
             self._hwmon_direct = False
+            if self.product_id == KRAKEN_Z3_PRODUCT_ID:
+                self._install_z3_lcd_reply_check(chosen)
             self._install_lcd_switch_guard(chosen)
             # Fresh device: no ring slot is displayed yet, and the panel is in its
             # firmware-stored display mode -- force a full re-init on the first
