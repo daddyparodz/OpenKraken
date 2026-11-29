@@ -32,7 +32,7 @@
     },
     {
       "kind": "bar",
-      "source": "cpu_load",
+      "source": "cpu_temp",
       "x": 158,
       "y": 237,
       "width": 324,
@@ -40,7 +40,7 @@
       "color": "#77d7ff",
       "track": "#25303c",
       "min": 0,
-      "max": 100
+      "max": 105
     },
     {
       "kind": "text",
@@ -71,7 +71,7 @@
     },
     {
       "kind": "bar",
-      "source": "gpu_load",
+      "source": "gpu_temp",
       "x": 158,
       "y": 362,
       "width": 324,
@@ -79,7 +79,7 @@
       "color": "#b6a0ff",
       "track": "#25303c",
       "min": 0,
-      "max": 100
+      "max": 90
     },
     {
       "kind": "text",
