@@ -115,6 +115,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("OpenKraken")
         self.setWindowIcon(theme.make_app_icon())
         self.setMinimumSize(*_MIN_SIZE)
+        self.resize(1040, 660)
 
         self._build_ui()
         self._build_tray()
@@ -124,6 +125,10 @@ class MainWindow(QMainWindow):
         # window). Documented in the Settings "run in background" tooltip.
         self._quit_shortcut = QShortcut(QKeySequence("Ctrl+Q"), self)
         self._quit_shortcut.activated.connect(self._quit)
+        self._undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
+        self._undo_shortcut.activated.connect(self._undo_edit)
+        self._redo_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        self._redo_shortcut.activated.connect(self._redo_edit)
 
         # Start on the dashboard.
         self._nav_buttons[0].setChecked(True)
@@ -379,6 +384,16 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------- navigation ---
     def _show_page(self, index: int) -> None:
         self._stack.setCurrentIndex(index)
+
+    def _undo_edit(self) -> None:
+        history = getattr(self._stack.currentWidget(), "edit_history", None)
+        if history is not None:
+            history.undo()
+
+    def _redo_edit(self) -> None:
+        history = getattr(self._stack.currentWidget(), "edit_history", None)
+        if history is not None:
+            history.redo()
 
     # ---------------------------------------------------- engine signals ---
     def _on_sample(self, status: object, _snap: object) -> None:

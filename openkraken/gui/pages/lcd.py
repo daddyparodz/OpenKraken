@@ -15,39 +15,44 @@ and persists via ``config.save()``.
 from __future__ import annotations
 
 import dataclasses
-import io
+import json
 import logging
+from pathlib import Path
+from shutil import copyfile
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QSize, Qt, QTimer
-from PyQt6.QtGui import (
-    QColor,
-    QFont,
-    QImage,
-    QPainter,
-    QPainterPath,
-    QPixmap,
-)
+from PyQt6.QtCore import QSignalBlocker, Qt, QTimer, QUrl
+from PyQt6.QtGui import QColor, QDesktopServices, QIcon, QPixmap
 from PyQt6.QtWidgets import (
+    QBoxLayout,
     QButtonGroup,
     QColorDialog,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
+    QStyle,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from openkraken.backend import lcd_render
+from openkraken.backend import lcd_render, lcd_styles
 from openkraken.config import LcdConfig
+from openkraken.gui.edit_history import EditHistory
+from openkraken.gui.gpu_dial_editor import GpuDialEditor
+from openkraken.gui.lcd_theme_editor import LcdThemeEditor
+from openkraken.gui.widgets.lcd_preview import RoundPreview, pil_to_qpixmap
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from openkraken.backend.device import DeviceStatus
@@ -86,82 +91,6 @@ _STREAM_MODES = (
 )
 
 
-class RoundPreview(QLabel):
-    """A QLabel that displays a pixmap clipped to an inscribed circle."""
-
-    def __init__(self, size_px: int = _PREVIEW_PX, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._size_px = size_px
-        self.setFixedSize(QSize(size_px, size_px))
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._source: QPixmap | None = None
-        self._placeholder_text = "LCD"
-
-    def sizeHint(self) -> QSize:  # noqa: D102 - trivial
-        return QSize(self._size_px, self._size_px)
-
-    def set_image(self, pixmap: QPixmap | None) -> None:
-        self._source = pixmap
-        self.update()
-
-    def set_placeholder(self, text: str) -> None:
-        self._source = None
-        self._placeholder_text = text
-        self.update()
-
-    def paintEvent(self, event) -> None:  # noqa: D102 - Qt override
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = self.rect()
-        path = QPainterPath()
-        path.addEllipse(rect.adjusted(1, 1, -1, -1).toRectF())
-        painter.setClipPath(path)
-
-        # Backdrop matching the device's near-black face.
-        painter.fillRect(rect, QColor("#0d0e12"))
-
-        if self._source is not None and not self._source.isNull():
-            scaled = self._source.scaled(
-                self._size_px,
-                self._size_px,
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            x = (self._size_px - scaled.width()) // 2
-            y = (self._size_px - scaled.height()) // 2
-            painter.drawPixmap(x, y, scaled)
-        else:
-            painter.setPen(QColor("#8b8e98"))
-            font = QFont()
-            font.setPointSize(16)
-            painter.setFont(font)
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._placeholder_text)
-
-        # Subtle purple rim.
-        painter.setClipping(False)
-        pen = painter.pen()
-        pen.setColor(QColor("#2a2d39"))
-        pen.setWidth(2)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawEllipse(rect.adjusted(1, 1, -1, -1))
-        painter.end()
-
-
-def _pil_to_qpixmap(image) -> QPixmap | None:
-    """Convert a PIL image to a QPixmap via an in-memory PNG."""
-    try:
-        buf = io.BytesIO()
-        image.convert("RGB").save(buf, format="PNG")
-        qimg = QImage.fromData(buf.getvalue(), "PNG")
-        if qimg.isNull():
-            return None
-        return QPixmap.fromImage(qimg)
-    except Exception:  # pragma: no cover - defensive
-        _LOGGER.debug("PIL -> QPixmap conversion failed", exc_info=True)
-        return None
-
-
 class LcdPage(QWidget):
     """Page for configuring the round LCD."""
 
@@ -190,12 +119,21 @@ class LcdPage(QWidget):
         self._cpu_vendor: str | None = getattr(_sensors, "cpu_vendor", None)
         self._gpu_vendor: str | None = getattr(_sensors, "gpu_vendor", None)
 
-        root = QHBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(18)
-
-        root.addWidget(self._build_left(), stretch=1)
-        root.addWidget(self._build_right())
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        self._panels = QBoxLayout(QBoxLayout.Direction.LeftToRight, content)
+        self._panels.setContentsMargins(16, 16, 16, 16)
+        self._panels.setSpacing(18)
+        self._controls = self._build_left()
+        self._preview_panel = self._build_right()
+        self._panels.addWidget(self._controls, stretch=1)
+        self._panels.addWidget(self._preview_panel)
+        scroll.setWidget(content)
+        root.addWidget(scroll)
 
         # Preview refresh timer: only renders sensor mode while the page shows.
         self._timer = QTimer(self)
@@ -208,6 +146,15 @@ class LcdPage(QWidget):
             _LOGGER.exception("could not connect sample_ready signal")
 
         self._load_config(self._lcd_cfg)
+        self.edit_history = EditHistory(self._build_config, self._restore_edits)
+        self._mode_group.buttonToggled.connect(self._record_mode_edit)
+        self._style_combo.currentIndexChanged.connect(self._apply_live_style)
+        for combo in (self._style_combo, self._stream_combo, self._orient_combo):
+            combo.currentIndexChanged.connect(self.edit_history.record)
+        self._interval_spin.valueChanged.connect(self.edit_history.record)
+        self.edit_history.watch_slider(self._bright_slider)
+        self.edit_history.watch_spin_shortcuts(self._bright_spin)
+        self.edit_history.watch_spin_shortcuts(self._interval_spin)
 
     # ------------------------------------------------------------------ build
     def _build_left(self) -> QWidget:
@@ -229,19 +176,45 @@ class LcdPage(QWidget):
         self._sensor_box = QGroupBox("Sensor screen")
         sform = QFormLayout(self._sensor_box)
         self._style_combo = QComboBox()
+        self._style_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._style_combo.setMinimumContentsLength(14)
+        self._style_combo.setToolTip("Switches live when a sensor screen is already active.")
         self._style_keys: list[str] = []
-        for key, label in lcd_render.STYLES.items():
-            self._style_keys.append(key)
-            self._style_combo.addItem(label)
+        self._populate_style_choices()
         self._style_combo.currentIndexChanged.connect(self._refresh_preview)
         self._style_combo.currentIndexChanged.connect(self._sync_ring_color_visibility)
-        sform.addRow("Style", self._style_combo)
+
+        self._styles_folder_button = QToolButton()
+        folder_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon)
+        self._styles_folder_button.setIcon(QIcon.fromTheme("folder-open", folder_icon))
+        self._styles_folder_button.setMinimumSize(36, 34)
+        self._styles_folder_button.setAccessibleName("Open styles folder")
+        self._styles_folder_button.setToolTip("Open styles folder")
+        self._styles_folder_button.clicked.connect(self._open_styles_folder)
+        style_row = QHBoxLayout()
+        style_row.addWidget(self._style_combo, 1)
+        style_row.addWidget(self._styles_folder_button)
+        sform.addRow("Style", style_row)
+
+        theme_actions = QHBoxLayout()
+        self._new_theme_button = QPushButton("New theme…")
+        self._new_theme_button.clicked.connect(self._new_theme)
+        self._edit_theme_button = QPushButton("Edit…")
+        self._edit_theme_button.setToolTip("Edit the selected theme or sensor layout")
+        self._edit_theme_button.clicked.connect(self._edit_style)
+        self._export_theme_button = QPushButton("Export…")
+        self._export_theme_button.setToolTip("Export the selected theme as a JSON file")
+        self._export_theme_button.clicked.connect(self._export_style)
+        for button in (self._new_theme_button, self._edit_theme_button, self._export_theme_button):
+            theme_actions.addWidget(button, 1)
+        sform.addRow("", theme_actions)
         self._sensor_form = sform
 
         self._interval_spin = QDoubleSpinBox()
         self._interval_spin.setRange(0.5, 10.0)
         self._interval_spin.setSingleStep(0.5)
         self._interval_spin.setDecimals(1)
+        self._interval_spin.setKeyboardTracking(False)
         self._interval_spin.setSuffix(" s")
         sform.addRow("Refresh", self._interval_spin)
 
@@ -311,6 +284,7 @@ class LcdPage(QWidget):
         self._bright_spin = QSpinBox()
         self._bright_spin.setRange(0, 100)
         self._bright_spin.setSuffix(" %")
+        self._bright_spin.setKeyboardTracking(False)
         self._bright_slider.valueChanged.connect(self._bright_spin.setValue)
         self._bright_spin.valueChanged.connect(self._bright_slider.setValue)
         bright_row.addWidget(self._bright_slider, stretch=1)
@@ -363,14 +337,13 @@ class LcdPage(QWidget):
 
     # ------------------------------------------------------------------ config
     def _load_config(self, cfg: LcdConfig) -> None:
+        self._lcd_cfg = dataclasses.replace(cfg)
         rb = self._mode_buttons.get(cfg.mode) or self._mode_buttons["liquid"]
         rb.blockSignals(True)
         rb.setChecked(True)
         rb.blockSignals(False)
 
-        # Style combo.
-        if cfg.sensor_style in self._style_keys:
-            self._style_combo.setCurrentIndex(self._style_keys.index(cfg.sensor_style))
+        self._populate_style_choices(cfg.sensor_style)
 
         self._interval_spin.setValue(
             min(10.0, max(0.5, float(cfg.sensor_interval)))
@@ -391,6 +364,10 @@ class LcdPage(QWidget):
         self._update_path_label()
         self._sync_mode_widgets()
 
+    def _restore_edits(self, cfg: LcdConfig) -> None:
+        self._load_config(cfg)
+        self._apply_live_style()
+
     def _current_mode(self) -> str:
         for value, button in self._mode_buttons.items():
             if button.isChecked():
@@ -402,6 +379,97 @@ class LcdPage(QWidget):
         if 0 <= idx < len(self._style_keys):
             return self._style_keys[idx]
         return next(iter(lcd_render.STYLES), "liquid_ring")
+
+    def _populate_style_choices(self, selected: str | None = None) -> None:
+        if selected is None:
+            selected = self._current_style()
+        choices = lcd_render.style_choices()
+        if selected not in choices:
+            if selected.startswith(lcd_styles.CUSTOM_PREFIX):
+                choices[selected] = f"Unavailable: {selected.removeprefix(lcd_styles.CUSTOM_PREFIX)}"
+            else:
+                selected = "liquid_ring"
+        current = [(key, self._style_combo.itemText(i)) for i, key in enumerate(self._style_keys)]
+        with QSignalBlocker(self._style_combo):
+            if list(choices.items()) != current:
+                self._style_combo.clear()
+                self._style_keys = list(choices)
+                self._style_combo.addItems(list(choices.values()))
+            self._style_combo.setCurrentIndex(self._style_keys.index(selected))
+
+    def _open_styles_folder(self) -> None:
+        try:
+            lcd_styles.STYLES_DIR.mkdir(parents=True, exist_ok=True)
+            template = Path(__file__).resolve().parents[2] / "resources" / "thermal-bars.json"
+            example = lcd_styles.STYLES_DIR / template.name
+            if not any(lcd_styles.STYLES_DIR.iterdir()) and template.is_file():
+                copyfile(template, example)
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(lcd_styles.STYLES_DIR))):
+                raise OSError("Could not open the file manager.")
+        except OSError as exc:
+            QMessageBox.warning(self, "Styles folder", str(exc))
+        self._populate_style_choices()
+
+    def _update_theme_actions(self) -> None:
+        selected = self._current_style()
+        style = lcd_styles.get_style(selected)
+        self._edit_theme_button.setEnabled(
+            selected == "gpu_dial" or (style is not None and style[1].startswith("#"))
+        )
+        self._export_theme_button.setEnabled(selected in lcd_render.STYLES or style is not None)
+
+    def _edit_style(self) -> None:
+        if self._current_style() == "gpu_dial":
+            self._edit_sensor_layout()
+        else:
+            self._edit_custom_theme()
+
+    def _new_theme(self) -> None:
+        self._open_theme_editor()
+
+    def _edit_custom_theme(self) -> None:
+        style = self._current_style()
+        try:
+            document = lcd_render.style_export(style)
+            if "elements" not in document:
+                return
+            filename = style.removeprefix(lcd_styles.CUSTOM_PREFIX) + ".json"
+            self._open_theme_editor(document, lcd_styles.STYLES_DIR / filename)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Edit theme", str(exc))
+
+    def _open_theme_editor(self, document=None, path=None) -> None:
+        editor = LcdThemeEditor(
+            self._build_lcd_data, self._engine.history.metrics_snapshot, document, path, self
+        )
+        editor.exec()
+        editor.deleteLater()
+        self._populate_style_choices()
+        self._refresh_preview()
+
+    def _export_style(self) -> None:
+        style = self._current_style()
+        try:
+            payload = lcd_render.style_export(style, self._ring_color)
+            lcd_styles.STYLES_DIR.mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Export style", str(exc))
+            return
+        filename = style.removeprefix(lcd_styles.CUSTOM_PREFIX).replace("_", "-")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export current style", str(lcd_styles.STYLES_DIR / f"{filename}-copy.json"),
+            "OpenKraken style (*.json)",
+        )
+        if not path:
+            return
+        destination = Path(path)
+        if not destination.suffix:
+            destination = destination.with_suffix(".json")
+        try:
+            destination.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "Export style", str(exc))
+        self._populate_style_choices()
 
     def _sync_mode_widgets(self) -> None:
         mode = self._current_mode()
@@ -427,12 +495,24 @@ class LcdPage(QWidget):
         """Show the ring-colour row only for styles that draw a ring."""
         visible = self._current_style() in self._RING_STYLES
         self._sensor_form.setRowVisible(self._ring_color_row, visible)
+        self._update_theme_actions()
+
+    def _edit_sensor_layout(self) -> None:
+        dialog = GpuDialEditor(self._build_lcd_data, self)
+        try:
+            dialog.exec()
+        finally:
+            lcd_render.preview_gpu_dial_layout(None)
+            dialog.deleteLater()
+        self._refresh_preview()
 
     def _reset_ring_color(self) -> None:
         """Reset the liquid-ring colour to the default purple."""
         self._ring_color = _DEFAULT_RING_COLOR
         self._update_ring_color_swatch()
         self._refresh_preview()
+        self.edit_history.record()
+        self._apply_live_style()
 
     def _update_ring_color_swatch(self) -> None:
         r, g, b = self._ring_color
@@ -447,11 +527,17 @@ class LcdPage(QWidget):
             self._ring_color = (chosen.red(), chosen.green(), chosen.blue())
             self._update_ring_color_swatch()
             self._refresh_preview()
+            self.edit_history.record()
+            self._apply_live_style()
 
     # ------------------------------------------------------------------ slots
     def _on_mode_toggled(self, _button, checked: bool) -> None:
         if checked:
             self._sync_mode_widgets()
+
+    def _record_mode_edit(self, _button, checked: bool) -> None:
+        if checked:
+            self.edit_history.record()
 
     def _pick_file(self) -> None:
         mode = self._current_mode()
@@ -472,6 +558,7 @@ class LcdPage(QWidget):
             self._lcd_cfg.image_path = path
         self._update_path_label()
         self._refresh_preview()
+        self.edit_history.record()
 
     def _on_sample(self, status: "DeviceStatus", snap: "SystemSnapshot") -> None:
         self._last_status = status
@@ -479,6 +566,17 @@ class LcdPage(QWidget):
         # Live preview is driven by the timer; no per-sample repaint here.
 
     # ------------------------------------------------------------------ preview
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        controls_width = self._controls.minimumSizeHint().width()
+        preview_width = self._preview_panel.minimumSizeHint().width()
+        required = controls_width + preview_width + 50
+        direction = (
+            QBoxLayout.Direction.LeftToRight if event.size().width() >= required
+            else QBoxLayout.Direction.TopToBottom
+        )
+        self._panels.setDirection(direction)
+
     def showEvent(self, event) -> None:  # noqa: D102 - Qt override
         super().showEvent(event)
         self._timer.start()
@@ -493,6 +591,8 @@ class LcdPage(QWidget):
             return
         mode = self._current_mode()
         if mode == "sensors":
+            self._populate_style_choices()
+            self._update_theme_actions()
             self._render_sensor_preview()
         elif mode == "static":
             self._render_file_preview(self._lcd_cfg.image_path)
@@ -511,7 +611,7 @@ class LcdPage(QWidget):
             _LOGGER.exception("lcd_render.render failed")
             self._preview.set_placeholder("render error")
             return
-        pixmap = _pil_to_qpixmap(image)
+        pixmap = pil_to_qpixmap(image)
         if pixmap is None:
             self._preview.set_placeholder("render error")
         else:
@@ -529,7 +629,7 @@ class LcdPage(QWidget):
 
                 with Image.open(path) as img:
                     img.seek(0)
-                    pixmap = _pil_to_qpixmap(img) or QPixmap()
+                    pixmap = pil_to_qpixmap(img) or QPixmap()
             except Exception:
                 _LOGGER.debug("file preview load failed for %s", path, exc_info=True)
                 pixmap = QPixmap()
@@ -562,7 +662,16 @@ class LcdPage(QWidget):
             fan_rpm=getattr(status, "fan_rpm", None) if status else None,
             cpu_vendor=self._cpu_vendor,
             gpu_vendor=self._gpu_vendor,
-            ring_color=tuple(self._lcd_cfg.ring_color),
+            ring_color=tuple(self._ring_color),
+            metric_history=self._engine.history.lcd_snapshot(self._current_style()),
+            pump_duty=getattr(status, "pump_duty", None),
+            fan_duty=getattr(status, "fan_duty", None),
+            cpu_freq_mhz=getattr(snap, "cpu_freq_mhz", None),
+            gpu_power_w=getattr(snap, "gpu_power_w", None),
+            ram_used_gb=getattr(snap, "ram_used_gb", None),
+            ram_total_gb=getattr(snap, "ram_total_gb", None),
+            gpu_vram_used_mb=getattr(snap, "gpu_vram_used_mb", None),
+            gpu_vram_total_mb=getattr(snap, "gpu_vram_total_mb", None),
         )
 
     # ------------------------------------------------------------------ apply
@@ -585,9 +694,20 @@ class LcdPage(QWidget):
         i = self._stream_combo.currentIndex()
         return self._stream_keys[i] if 0 <= i < len(self._stream_keys) else "auto"
 
+    def _apply_live_style(self, *_signal_args) -> None:
+        current = self._config.lcd
+        if current.mode != "sensors" or self._current_mode() != "sensors":
+            return
+        style, color = self._current_style(), self._ring_color
+        if (current.sensor_style, current.ring_color) == (style, color):
+            return
+        self._engine.apply_lcd_style(style, color)
+        self._config.lcd = dataclasses.replace(current, sensor_style=style, ring_color=color)
+        self._config.save()
+
     def _apply(self) -> None:
         cfg = self._build_config()
-        self._lcd_cfg = cfg
+        self._lcd_cfg = dataclasses.replace(cfg)
         try:
             self._engine.apply_lcd(cfg)
         except Exception:

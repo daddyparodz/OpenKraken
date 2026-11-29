@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "openkraken"
 version = "0.5.1"
-description = "A Linux clone of NZXT CAM for the NZXT Kraken 2024 Elite RGB (PyQt6 + liquidctl)."
+description = "Linux monitoring and control for NZXT Kraken liquid coolers."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -52,4 +52,7 @@ include-package-data = true
 include = ["openkraken", "openkraken.*"]
 
 [tool.setuptools.package-data]
-openkraken = ["resources/*.svg", "resources/*.png"]
+openkraken = ["resources/*.svg", "resources/*.png", "resources/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

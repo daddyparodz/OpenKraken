@@ -49,7 +49,9 @@ from PyQt6.QtWidgets import (
 )
 
 from openkraken.backend import lighting_fx
+from openkraken.backend.device import KRAKEN_Z3_PRODUCT_ID
 from openkraken.config import LightingChannelConfig, LightingConfig
+from openkraken.gui.edit_history import EditHistory
 from openkraken.gui.theme import COLORS
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -300,6 +302,7 @@ class ChannelPanel(QGroupBox):
         self.bright_spin = QSpinBox()
         self.bright_spin.setRange(0, 100)
         self.bright_spin.setSuffix(" %")
+        self.bright_spin.setKeyboardTracking(False)
         self.bright_slider.valueChanged.connect(self.bright_spin.setValue)
         self.bright_spin.valueChanged.connect(self.bright_slider.setValue)
         self.bright_slider.valueChanged.connect(lambda _v: self._notify())
@@ -471,6 +474,7 @@ class LightingPage(QWidget):
         super().__init__(parent)
         self._engine = engine
         self._config = config
+        self._external_only = False
         # Work on a private copy of the lighting config; the engine snapshots
         # through apply_lighting so live edits never race the engine thread.
         self._lighting_cfg = _copy_lighting(config.lighting)
@@ -557,10 +561,10 @@ class LightingPage(QWidget):
         apply_row.addWidget(self._apply_button)
         root.addLayout(apply_row)
 
-        caption = QLabel(_CAPTION)
-        caption.setWordWrap(True)
-        caption.setProperty("hint", True)
-        root.addWidget(caption)
+        self._caption = QLabel(_CAPTION)
+        self._caption.setWordWrap(True)
+        self._caption.setProperty("hint", True)
+        root.addWidget(self._caption)
 
         # --- preview timer ----------------------------------------------------
         self._timer = QTimer(self)
@@ -568,6 +572,13 @@ class LightingPage(QWidget):
         self._timer.timeout.connect(self._refresh_preview)
 
         self._load_config(self._lighting_cfg)
+        self.edit_history = EditHistory(self._snapshot_edits, self._load_config)
+        self._enable_check.toggled.connect(self.edit_history.record)
+        self._sync_check.toggled.connect(self.edit_history.record)
+        for panel in (self._ring_panel, self._fans_panel):
+            panel.bright_slider.sliderReleased.connect(self.edit_history.record)
+            self.edit_history.watch_spin_shortcuts(panel.bright_spin)
+        self._engine.connection_changed.connect(self._on_connection_changed)
         self._refresh_detected()
 
     # ------------------------------------------------------------------ config
@@ -589,6 +600,7 @@ class LightingPage(QWidget):
         """Reload every widget from the shared config (external mutation)."""
         self._lighting_cfg = _copy_lighting(self._config.lighting)
         self._load_config(self._lighting_cfg)
+        self.edit_history.reset()
 
     def _dim(self, widget: QWidget, dimmed: bool) -> None:
         """Visually dim (and disable) a section that is currently not usable.
@@ -611,7 +623,7 @@ class LightingPage(QWidget):
     def _sync_enabled_state(self) -> None:
         """Dim every section that the enable + sync toggles make unusable."""
         enabled = self._enable_check.isChecked()
-        sync = self._sync_check.isChecked()
+        sync = self._sync_check.isChecked() and not self._external_only
         # Master toggle off -> everything below it reads as inert.
         self._dim(self._ring_panel, not enabled)
         self._dim(self._sync_check, not enabled)
@@ -619,11 +631,34 @@ class LightingPage(QWidget):
         # Fans follow the ring while sync is on, so the panel is unusable.
         self._dim(self._fans_panel, (not enabled) or sync)
 
+    def _on_connection_changed(self, connected: bool, _description: str) -> None:
+        if connected:
+            self._external_only = self._engine.device.product_id == KRAKEN_Z3_PRODUCT_ID
+            for widget in (self._ring_panel, self._sync_check, self._preview_col):
+                widget.setVisible(not self._external_only)
+            self._fans_panel.setTitle("External RGB" if self._external_only else "Fans")
+            self._caption.setText(
+                "Controls strips and fans connected to the Kraken RGB header. "
+                "Animated effects run while OpenKraken is active."
+                if self._external_only else _CAPTION
+            )
+            self._sync_enabled_state()
+        self._refresh_detected()
+
     def _refresh_detected(self) -> None:
         """Show detected per-channel LED counts from the device, if known."""
         counts = self._detected_led_counts()
         ring = counts.get("ring")
         fans = counts.get("fans")
+        if self._external_only:
+            if fans is None:
+                label = ""
+            elif fans == 0:
+                label = "No RGB accessories detected"
+            else:
+                label = f"External RGB: {fans} LEDs detected"
+            self._detected_label.setText(label)
+            return
         if ring is None and fans is None:
             self._detected_label.setText("")
             return
@@ -669,6 +704,11 @@ class LightingPage(QWidget):
         # clock so the preview reflects the new config from t=0.
         self._reset_preview_origin()
         self._refresh_preview()
+        if hasattr(self, "edit_history") and not (
+            self._ring_panel.bright_slider.isSliderDown()
+            or self._fans_panel.bright_slider.isSliderDown()
+        ):
+            self.edit_history.record()
 
     def _reset_preview_origin(self) -> None:
         self._preview_origin = time.monotonic()
@@ -685,7 +725,7 @@ class LightingPage(QWidget):
         self._timer.stop()
 
     def _refresh_preview(self) -> None:
-        if not self.isVisible():
+        if not self.isVisible() or self._external_only:
             return
         # The preview always shows the RING channel (the pump ring is what the
         # round widget depicts). When sync is on this is also what the fans get.
@@ -715,9 +755,18 @@ class LightingPage(QWidget):
         self._preview.set_colors([_normalize_color(c) for c in colors])
 
     # ------------------------------------------------------------------ apply
+    def _snapshot_edits(self) -> LightingConfig:
+        return LightingConfig(
+            enabled=self._enable_check.isChecked(),
+            sync=self._sync_check.isChecked(),
+            ring=self._ring_panel.build_config(),
+            fans=self._fans_panel.build_config(),
+        )
+
     def _build_config(self) -> LightingConfig:
         ring_cfg = self._ring_panel.build_config()
-        if self._sync_check.isChecked():
+        sync = self._sync_check.isChecked() and not self._external_only
+        if sync:
             # Sync: the ring config drives both channels (engine applies ring to
             # both, but we persist a matching copy for the fans so the saved file
             # is self-consistent).
@@ -726,7 +775,7 @@ class LightingPage(QWidget):
             fans_cfg = self._fans_panel.build_config()
         return LightingConfig(
             enabled=bool(self._enable_check.isChecked()),
-            sync=bool(self._sync_check.isChecked()),
+            sync=sync,
             ring=ring_cfg,
             fans=fans_cfg,
         )
@@ -748,6 +797,7 @@ class LightingPage(QWidget):
         # applied so it does not show stale colours when sync is later turned off.
         if cfg.sync:
             self._fans_panel.load_config(cfg.fans)
+            self.edit_history.record()
 
 
 # --------------------------------------------------------------------------- #

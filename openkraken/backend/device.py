@@ -166,6 +166,7 @@ class _BucketFailureWatcher(logging.Handler):
 
 #: Vendor id for NZXT (all Kraken devices).
 _NZXT_VENDOR_ID = 0x1E71
+KRAKEN_Z3_PRODUCT_ID = 0x3008
 
 # Exceptions the liquidctl driver can raise from ``set_screen`` that are
 # *recoverable* content/validation problems on a healthy, connected device (an
@@ -242,6 +243,18 @@ _HUE2_MAX_ACCESSORIES_IN_CHANNEL = 6
 #: we keep our own table rather than relying on it).  Unknown ids fall back to
 #: ``_FALLBACK_ACCESSORY_LEDS`` with a log line.
 _ACCESSORY_LED_COUNTS: dict[int, int] = {
+    0x01: 10,  # HUE+ strip
+    0x02: 8,   # AER RGB
+    0x04: 10,  # HUE 2 strip 300 mm
+    0x05: 8,   # HUE 2 strip 250 mm
+    0x06: 6,   # HUE 2 strip 200 mm
+    0x07: 18,  # HUE 2 cable comb
+    0x09: 15,  # HUE 2 underglow 300 mm (per module)
+    0x0A: 10,  # HUE 2 underglow 200 mm (per module)
+    0x0B: 8,   # AER RGB 2 120
+    0x0C: 8,   # AER RGB 2 140
+    0x13: 18,  # F120 RGB
+    0x14: 18,  # F140 RGB
     0x1E: 24,  # Kraken 2024 Elite Pump Ring
     0x17: 8,   # F140 RGB Core (per-fan)
     0x18: 8,   # F120 RGB Core (per-fan)
@@ -493,7 +506,7 @@ class KrakenDevice:
                 return False
 
             try:
-                candidates = list(find_liquidctl_devices())
+                candidates = list(find_liquidctl_devices(vendor=_NZXT_VENDOR_ID))
             except Exception:
                 logger.exception("find_liquidctl_devices() failed")
                 self._mark_disconnected()
@@ -1166,7 +1179,7 @@ class KrakenDevice:
             # still be inspected).
             self.last_lighting_reply = list(reply)
 
-            info = _parse_lighting_info(reply)
+            info = _parse_lighting_info(reply, external_only=self.product_id == KRAKEN_Z3_PRODUCT_ID)
             if info is None:
                 # Malformed/short reply: validation problem, not an I/O fault --
                 # do NOT disconnect.
@@ -1192,6 +1205,12 @@ class KrakenDevice:
             return info.led_counts[channel]
         return _FALLBACK_LED_COUNTS.get(channel, _FALLBACK_ACCESSORY_LEDS)
 
+    @property
+    def lighting_channels(self) -> tuple[str, ...]:
+        if self.product_id == KRAKEN_Z3_PRODUCT_ID:
+            return ("fans",)
+        return tuple(LIGHTING_CHANNELS)
+
     def write_lighting_frame(
         self,
         channel: str,
@@ -1216,6 +1235,20 @@ class KrakenDevice:
         marks the device disconnected so the engine can reconnect.  ``channel``
         must be a key of :data:`LIGHTING_CHANNELS`.
         """
+        if self.product_id == KRAKEN_Z3_PRODUCT_ID:
+            if channel != "fans":
+                return False
+            with self._lock:
+                if not self._connected or self._dev is None:
+                    return False
+                try:
+                    self._dev.set_color("external", "super-fixed", led_colors[:40])
+                    return True
+                except Exception:
+                    logger.exception("Failed to write the Kraken Z3 external RGB channel")
+                    self._mark_disconnected()
+                    return False
+
         mask = LIGHTING_CHANNELS.get(channel)
         if mask is None:
             logger.warning(
@@ -1553,6 +1586,8 @@ class KrakenDevice:
         self._dev = None
         self._connected = False
         self._description = ""
+        self.lighting_info = None
+        self.last_lighting_reply = None
         if dev is not None:
             self._safe_release(dev)
 
@@ -1656,7 +1691,7 @@ def _clamp(value: int, low: int, high: int) -> int:
     return max(low, min(high, value))
 
 
-def _parse_lighting_info(reply: list[int]) -> LightingInfo | None:
+def _parse_lighting_info(reply: list[int], *, external_only: bool = False) -> LightingInfo | None:
     """Parse a ``0x21 0x03`` reply into :class:`LightingInfo` (PROTOCOL.md §6).
 
     Layout: channel count at byte 14; accessory ids start at byte 15 with a
@@ -1671,7 +1706,7 @@ def _parse_lighting_info(reply: list[int]) -> LightingInfo | None:
     per channel.  Returns ``None`` (logged) for a reply too short to parse.
     """
     # Channel-name -> channel index (PROTOCOL.md §2).
-    channel_indices = {"ring": 0, "fans": 1}
+    channel_indices = {"fans": 0} if external_only else {"ring": 0, "fans": 1}
 
     # Need to reach the last slot of the highest channel index we read.
     max_index = max(channel_indices.values())
@@ -1716,7 +1751,10 @@ def _parse_lighting_info(reply: list[int]) -> LightingInfo | None:
         accessories[name] = ids
         # Fall back to the conservative default when a channel reports nothing
         # (e.g. a short reply that didn't include this channel's slots).
-        led_counts[name] = total if total > 0 else _FALLBACK_LED_COUNTS.get(name, 0)
+        if external_only:
+            led_counts[name] = min(total, 40)
+        else:
+            led_counts[name] = total if total > 0 else _FALLBACK_LED_COUNTS.get(name, 0)
 
     if len(reply) < min_len:
         logger.warning(

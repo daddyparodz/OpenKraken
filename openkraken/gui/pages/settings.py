@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
 
 from openkraken import __version__
 from openkraken.backend import updater
+from openkraken.gui.edit_history import EditHistory
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from openkraken.backend.engine import ControlEngine
@@ -135,6 +136,18 @@ class SettingsPage(QWidget):
         root.addLayout(save_row)
 
         self._load_config()
+        self._numeric_edits = (self._poll_spin, self._history_spin)
+        self._boolean_edits = (
+            self._start_min, self._close_tray, self._run_background,
+            self._apply_start, self._auto_update,
+        )
+        self.edit_history = EditHistory(self._snapshot_edits, self._restore_edits)
+        for spin in self._numeric_edits:
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(self.edit_history.record)
+            self.edit_history.watch_spin_shortcuts(spin)
+        for check in self._boolean_edits:
+            check.toggled.connect(self.edit_history.record)
         self._refresh_device_info()
 
         # React to connection transitions emitted by the engine.
@@ -179,7 +192,7 @@ class SettingsPage(QWidget):
         )
         form.addRow("", self._run_background)
 
-        self._apply_start = QCheckBox("Apply saved settings on start")
+        self._apply_start = QCheckBox("Apply saved settings on start and reconnect")
         form.addRow("", self._apply_start)
 
         return box
@@ -328,6 +341,19 @@ class SettingsPage(QWidget):
         self._close_tray.setChecked(bool(cfg.close_to_tray))
         self._run_background.setChecked(bool(cfg.run_in_background))
         self._apply_start.setChecked(bool(cfg.apply_on_start))
+
+    def _snapshot_edits(self):
+        return (
+            tuple(spin.value() for spin in self._numeric_edits),
+            tuple(check.isChecked() for check in self._boolean_edits),
+        )
+
+    def _restore_edits(self, state) -> None:
+        numbers, choices = state
+        for spin, value in zip(self._numeric_edits, numbers):
+            spin.setValue(value)
+        for check, checked in zip(self._boolean_edits, choices):
+            check.setChecked(checked)
 
     def _refresh_device_info(self) -> None:
         device = getattr(self._engine, "device", None)

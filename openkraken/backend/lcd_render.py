@@ -6,7 +6,7 @@ RGB images designed for a *round* display: only the circle inscribed in the
 square is physically visible, so every piece of content is kept inside a circle
 of radius 320 (centred on the canvas) with an additional safe margin.
 
-Three styles are offered (see :data:`STYLES`):
+Available styles (see :data:`STYLES`):
 
 ``liquid_ring``
     CAM-classic look: a thin gray full ring with a thick purple arc whose sweep
@@ -22,18 +22,27 @@ Three styles are offered (see :data:`STYLES`):
     the left and GPU on the right at medium size, with pump and fan RPM along
     the bottom.
 
+``gpu_dial``
+    GPU, CPU and liquid temperatures with a colour-gradient GPU dial.
+
 The rendered frame is written as a PNG (typically to ``/dev/shm`` so the engine
 can push it to the device via ``set_lcd_static`` without SSD wear at ~0.5 Hz).
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import math
-from dataclasses import dataclass
+import tempfile
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
+
+from openkraken.backend import lcd_styles
+from openkraken.config import DEFAULT_CONFIG_DIR
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -44,6 +53,8 @@ _LOGGER = logging.getLogger(__name__)
 STYLES: dict[str, str] = {
     "liquid_ring": "Liquid ring",      # huge liquid temp, purple arc gauge around rim
     "cpu_gpu": "CPU / GPU split",      # two half-dials: CPU temp+load top, GPU temp+load bottom
+    "gpu_dial": "GPU dial + CPU / liquid",
+    "thermal_overview": "Thermal overview",
     "triple": "All sensors",           # liquid center-big, cpu left, gpu right, pump/fan footer
 }
 
@@ -125,6 +136,13 @@ _FONT_CANDIDATES = (
 # --------------------------------------------------------------------------- #
 
 
+@dataclass(frozen=True)
+class LcdMetricHistory:
+    end: float
+    sample_interval: float
+    series: dict[str, list[tuple[float, float]]]
+
+
 @dataclass
 class LcdData:
     """Snapshot of the values a sensor screen can display.
@@ -145,6 +163,15 @@ class LcdData:
     gpu_vendor: str | None = None
     #: Colour of the liquid arc when below the warn threshold (RGB 0-255).
     ring_color: tuple[int, int, int] = _ACCENT
+    metric_history: LcdMetricHistory | None = None
+    pump_duty: float | None = None
+    fan_duty: float | None = None
+    cpu_freq_mhz: float | None = None
+    gpu_power_w: float | None = None
+    ram_used_gb: float | None = None
+    ram_total_gb: float | None = None
+    gpu_vram_used_mb: float | None = None
+    gpu_vram_total_mb: float | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -738,6 +765,302 @@ def _render_triple(data: LcdData) -> Image.Image:
 
 
 # --------------------------------------------------------------------------- #
+# Style: gpu_dial
+# --------------------------------------------------------------------------- #
+
+_GPU_DIAL_MIN = 20
+_GPU_DIAL_MAX = 100
+_GPU_DIAL_START = 144
+_GPU_DIAL_SWEEP = 252
+_GPU_DIAL_COLORS = ((47, 235, 168), (252, 221, 78), (255, 79, 85))
+
+
+DialPosition = tuple[int, int, int]
+GPU_DIAL_SENSORS = ("gpu", "cpu", "liquid")
+GPU_DIAL_DETAILS = {"gpu": "gpu_load", "cpu": "cpu_load", "liquid": "pump"}
+GPU_DIAL_NAMES = {"gpu": "GPU", "cpu": "CPU", "liquid": "LIQUID"}
+GPU_DIAL_NAME_LIMIT = 40
+
+# The user's layout file can override text positions and sizes while streaming.
+GPU_DIAL_LAYOUT_PATH = DEFAULT_CONFIG_DIR / "gpu-dial-layout.json"
+GPU_DIAL_LAYOUT: dict[str, DialPosition | None] = {
+    "gpu_label": (320, 150, 29),
+    "gpu_temp": (320, 245, 144),
+    "gpu_load": None,
+    "cpu_label": (219, 380, 29),
+    "cpu_temp": (219, 437, 69),
+    "cpu_load": None,
+    "liquid_label": (421, 380, 29),
+    "liquid_temp": (421, 437, 69),
+    "pump": None,
+}
+
+
+@dataclass(frozen=True)
+class GpuDialLayout:
+    positions: dict[str, DialPosition | None]
+    hidden_sensors: frozenset[str] = frozenset()
+    display_names: dict[str, str] = field(default_factory=dict)
+    hidden_details: frozenset[str] = frozenset()
+
+    def name(self, sensor: str) -> str:
+        return self.display_names.get(sensor, GPU_DIAL_NAMES[sensor])
+
+    def shows_detail(self, sensor: str) -> bool:
+        return sensor not in self.hidden_details and self.positions[GPU_DIAL_DETAILS[sensor]] is not None
+
+
+def gpu_dial_detail_position(temperature: DialPosition) -> DialPosition:
+    """Place a new secondary reading below the current temperature."""
+    x, y, size = temperature
+    offset = round(size * 0.39) + 23
+    return x, min(CANVAS - 1, y + offset), 31
+
+
+_gpu_dial_preview: GpuDialLayout | None = None
+
+
+def preview_gpu_dial_layout(layout: GpuDialLayout | None) -> None:
+    """Use a temporary layout in this process until the editor closes."""
+    global _gpu_dial_preview
+    _gpu_dial_preview = layout
+
+
+def _gpu_dial_layout_from_json(overrides) -> GpuDialLayout:
+    if not isinstance(overrides, dict):
+        raise ValueError("expected an object")
+    overrides = dict(overrides)
+    hidden = overrides.pop("hidden_sensors", [])
+    if not isinstance(hidden, list) or any(key not in GPU_DIAL_SENSORS for key in hidden):
+        raise ValueError("hidden_sensors must list GPU dial sensor names")
+    hidden_details = overrides.pop("hidden_details", [])
+    if not isinstance(hidden_details, list) or any(key not in GPU_DIAL_SENSORS for key in hidden_details):
+        raise ValueError("hidden_details must list GPU dial sensor names")
+    names = overrides.pop("display_names", {})
+    if not isinstance(names, dict) or any(
+        key not in GPU_DIAL_SENSORS or not isinstance(name, str)
+        or not 0 < len(name.strip()) <= GPU_DIAL_NAME_LIMIT or not name.isprintable()
+        for key, name in names.items()
+    ):
+        raise ValueError("display_names must contain printable sensor names")
+    layout = dict(GPU_DIAL_LAYOUT)
+    for key, value in overrides.items():
+        if value is None and key in GPU_DIAL_LAYOUT and GPU_DIAL_LAYOUT[key] is None:
+            layout[key] = None
+            continue
+        if key not in layout or not isinstance(value, list) or len(value) != 3:
+            raise ValueError(f"expected a known element and [x, y, size] for {key}")
+        if any(type(item) is not int for item in value):
+            raise ValueError(f"expected integer coordinates and size for {key}")
+        x, y, size = value
+        if not (0 <= x < CANVAS and 0 <= y < CANVAS and 10 <= size <= 240):
+            raise ValueError(f"coordinates or font size out of range for {key}")
+        layout[key] = (x, y, size)
+    return GpuDialLayout(layout, frozenset(hidden), names, frozenset(hidden_details))
+
+
+@lru_cache(maxsize=1)
+def _read_gpu_dial_layout(path: Path, stamp: int) -> GpuDialLayout:
+    try:
+        return _gpu_dial_layout_from_json(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        _LOGGER.warning("Invalid GPU dial layout at %s: %s", path, exc)
+        return GpuDialLayout(dict(GPU_DIAL_LAYOUT))
+
+
+def load_gpu_dial_layout() -> GpuDialLayout:
+    try:
+        stamp = GPU_DIAL_LAYOUT_PATH.stat().st_mtime_ns
+    except OSError:
+        return GpuDialLayout(dict(GPU_DIAL_LAYOUT))
+    return _read_gpu_dial_layout(GPU_DIAL_LAYOUT_PATH, stamp)
+
+
+def _gpu_dial_layout_payload(layout: GpuDialLayout) -> dict:
+    return {
+        **layout.positions,
+        "hidden_sensors": sorted(layout.hidden_sensors),
+        "display_names": layout.display_names,
+        "hidden_details": sorted(layout.hidden_details),
+    }
+
+
+def save_gpu_dial_layout(layout: GpuDialLayout) -> None:
+    path = GPU_DIAL_LAYOUT_PATH
+    payload = _gpu_dial_layout_payload(layout)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            json.dump(payload, file, indent=2)
+            file.write("\n")
+            file.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    _read_gpu_dial_layout.cache_clear()
+
+
+def _gpu_dial_color(fraction: float) -> tuple[int, int, int]:
+    index = min(int(fraction * 2), 1)
+    blend = fraction * 2 - index
+    cold, hot = _GPU_DIAL_COLORS[index : index + 2]
+    return tuple(round(start + (end - start) * blend) for start, end in zip(cold, hot))
+
+
+def gpu_dial_text(data: LcdData, layout: GpuDialLayout) -> dict[str, str]:
+    def temperature(value):
+        return f"{_fmt_temp(value)}°" if value is not None and math.isfinite(value) else _PLACEHOLDER
+
+    def load(value):
+        return _fmt_load(value) if value is not None and math.isfinite(value) else _PLACEHOLDER
+
+    pump = _fmt_rpm(data.pump_rpm)
+    elements = {}
+    for sensor, value, detail in (
+        ("gpu", data.gpu_temp, load(data.gpu_load)),
+        ("cpu", data.cpu_temp, load(data.cpu_load)),
+        ("liquid", data.liquid_temp, pump),
+    ):
+        if sensor in layout.hidden_sensors:
+            continue
+        elements[f"{sensor}_label"] = layout.name(sensor)
+        elements[f"{sensor}_temp"] = temperature(value)
+        if layout.shows_detail(sensor):
+            elements[GPU_DIAL_DETAILS[sensor]] = detail
+    return elements
+
+
+def _gpu_dial_glyph_bounds(text: str, size: int) -> tuple[int, int, int, int]:
+    """Return the rendered text extent relative to its centre anchor."""
+    font = _font(size)
+    try:
+        return font.getbbox(text, anchor="mm")
+    except (ValueError, TypeError):
+        left, top, right, bottom = font.getbbox(text)
+        width, height = right - left, bottom - top
+        return (-width // 2, -height // 2, width // 2, height // 2)
+
+
+def _gpu_dial_text_runs(
+    key: str, text: str, size: int
+) -> tuple[tuple[str, float, int, int], ...]:
+    if not key.endswith("_temp") or not text.endswith("°"):
+        return ((text, 0, 0, size),)
+    digits = text.removesuffix("°")
+    left, top, right, _ = _gpu_dial_glyph_bounds(digits, size)
+    digits_x = -(left + right) / 2
+
+    degree_size = max(8, round(size * 0.48))
+    degree_left, degree_top, _, _ = _gpu_dial_glyph_bounds("°", degree_size)
+    degree_x = digits_x + right + max(1, round(size * 0.025)) - degree_left
+    degree_y = top - degree_top
+    return ((digits, digits_x, 0, size), ("°", degree_x, degree_y, degree_size))
+
+
+def gpu_dial_text_size(key: str, text: str, size: int) -> tuple[float, int, float, int]:
+    bounds = []
+    for label, dx, dy, font_size in _gpu_dial_text_runs(key, text, size):
+        left, top, right, bottom = _gpu_dial_glyph_bounds(label, font_size)
+        bounds.append((left + dx, top + dy, right + dx, bottom + dy))
+    lefts, tops, rights, bottoms = zip(*bounds)
+    return min(lefts), min(tops), max(rights), max(bottoms)
+
+
+def render_gpu_dial(data: LcdData, layout: GpuDialLayout | None = None) -> Image.Image:
+    """Render three temperatures with optional secondary readings."""
+    img, draw = _new_canvas()
+    cx, cy = CENTER
+    radius = SAFE_RADIUS - 12
+    arc_box = _arc_bbox(radius)
+
+    for degree in range(_GPU_DIAL_SWEEP):
+        color = _gpu_dial_color(degree / (_GPU_DIAL_SWEEP - 1))
+        start = _GPU_DIAL_START + degree
+        draw.arc(arc_box, start, start + 2, fill=color, width=12)
+
+    gpu_temp = data.gpu_temp
+    layout = layout or _gpu_dial_preview or load_gpu_dial_layout()
+    if gpu_temp is not None and math.isfinite(gpu_temp) and "gpu" not in layout.hidden_sensors:
+        fraction = max(0.0, min(1.0, (gpu_temp - _GPU_DIAL_MIN) / (_GPU_DIAL_MAX - _GPU_DIAL_MIN)))
+        angle = math.radians(_GPU_DIAL_START + fraction * _GPU_DIAL_SWEEP)
+        x = cx + (radius - 5) * math.cos(angle)
+        y = cy + (radius - 5) * math.sin(angle)
+        draw.ellipse((x - 13, y - 13, x + 13, y + 13), fill=_gpu_dial_color(fraction))
+        draw.ellipse((x - 7, y - 7, x + 7, y + 7), fill=_TEXT)
+
+    for key, text in gpu_dial_text(data, layout).items():
+        x, y, size = layout.positions[key]
+        is_detail = key in GPU_DIAL_DETAILS.values()
+        subtle = (177, 184, 195)
+        if key.endswith("_label") or (is_detail and text == _PLACEHOLDER):
+            color = _TEXT_DIM
+        else:
+            color = subtle if is_detail else _TEXT
+        for label, dx, dy, font_size in _gpu_dial_text_runs(key, text, size):
+            ink = subtle if label == "°" and key.endswith("_temp") else color
+            _draw_text_anchored(draw, (x + dx, y + dy), label, _font(font_size), ink)
+
+    return img
+
+
+def _render_thermal_overview(data: LcdData) -> Image.Image:
+    """Show liquid temperature in the centre and matched CPU/GPU readings below."""
+    background = (10, 16, 20)
+    text = (239, 244, 245)
+    secondary = (162, 181, 188)
+    track = (33, 49, 57)
+    accent = (91, 219, 192)
+    image = Image.new("RGB", (CANVAS, CANVAS), background)
+    draw = ImageDraw.Draw(image)
+
+    # Open at the bottom. The fill grows outwards from twelve o'clock so the
+    # liquid's visual weight stays centred as the temperature changes.
+    radius = 280
+    width = 12
+    start, end = 136, 404
+    box = _arc_bbox(radius)
+    draw.arc(box, start, end, fill=track, width=width)
+    liquid = data.liquid_temp
+    if liquid is not None and math.isfinite(liquid):
+        fraction = max(0.0, min(1.0, (liquid - 20) / 35))
+        if liquid >= _THRESHOLDS["liquid"][1]:
+            accent = (250, 103, 105)
+        elif liquid >= _THRESHOLDS["liquid"][0]:
+            accent = (251, 191, 104)
+        half_sweep = (end - start) * fraction / 2
+        angle_start, angle_end = 270 - half_sweep, 270 + half_sweep
+        draw.arc(box, angle_start, angle_end, fill=accent, width=width)
+        for angle in (angle_start, angle_end):
+            radians = math.radians(angle)
+            x = CENTER[0] + (radius - width / 2) * math.cos(radians)
+            y = CENTER[1] + (radius - width / 2) * math.sin(radians)
+            cap = width / 2
+            draw.ellipse((x - cap, y - cap, x + cap, y + cap), fill=accent)
+
+    def temperature(x: int, y: int, value: float | None, size: int, color: tuple[int, int, int]):
+        label = f"{_fmt_temp(value)}°" if value is not None and math.isfinite(value) else _PLACEHOLDER
+        for glyphs, dx, dy, font_size in _gpu_dial_text_runs("thermal_temp", label, size):
+            ink = secondary if glyphs in ("°", _PLACEHOLDER) else color
+            _draw_text_anchored(draw, (x + dx, y + dy), glyphs, _font(font_size), ink)
+
+    _draw_text_anchored(draw, (320, 148), "LIQUID", _font(32), secondary)
+    temperature(320, 238, liquid, 158, text)
+    draw.line((215, 331, 425, 331), fill=track, width=2)
+
+    for x, label, value, load in (
+        (215, "CPU", data.cpu_temp, data.cpu_load),
+        (425, "GPU", data.gpu_temp, data.gpu_load),
+    ):
+        _draw_text_anchored(draw, (x, 374), label, _font(29), secondary)
+        temperature(x, 428, value, 76, text)
+        usage = _fmt_load(load) if load is not None and math.isfinite(load) else _PLACEHOLDER
+        _draw_text_anchored(draw, (x, 483), usage, _font(30), secondary)
+
+    return image
+
+
+# --------------------------------------------------------------------------- #
 # Public API
 # --------------------------------------------------------------------------- #
 
@@ -745,7 +1068,116 @@ _RENDERERS = {
     "liquid_ring": _render_liquid_ring,
     "cpu_gpu": _render_cpu_gpu,
     "triple": _render_triple,
+    "gpu_dial": render_gpu_dial,
+    "thermal_overview": _render_thermal_overview,
 }
+
+
+def style_choices() -> dict[str, str]:
+    custom = lcd_styles.style_choices()
+    names = list(STYLES.values()) + list(custom.values())
+    return {
+        **STYLES,
+        **{
+            key: f"{name} ({key.removeprefix(lcd_styles.CUSTOM_PREFIX)})" if names.count(name) > 1 else name
+            for key, name in custom.items()
+        },
+    }
+
+
+def style_export(style: str, ring_color: tuple[int, int, int] | None = None) -> dict:
+    """Return a standalone file for the selected style and its layout."""
+    if style in STYLES:
+        preset = {"version": 1, "name": STYLES[style], "base": style}
+        if style == "gpu_dial":
+            preset["layout"] = _gpu_dial_layout_payload(load_gpu_dial_layout())
+        if style in ("liquid_ring", "triple") and ring_color is not None:
+            preset["ring_color"] = "#{:02x}{:02x}{:02x}".format(*ring_color)
+        return preset
+    if lcd_styles.get_style(style) is None:
+        raise ValueError("The style file is missing or invalid.")
+    name = style.removeprefix(lcd_styles.CUSTOM_PREFIX)
+    return json.loads((lcd_styles.STYLES_DIR / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def _style_fraction(data, source, low, high):
+    value = getattr(data, source)
+    if value is None or not math.isfinite(value):
+        return 0.0
+    return max(0, min(1, (value - low) / (high - low)))
+
+
+def _draw_style_trace(draw, payload, history):
+    if history is None:
+        return
+    x, y, width, height, source, seconds, low, high, color, stroke = payload
+    start = history.end - seconds
+    previous = None
+    for stamp, value in history.series.get(source, ()):
+        if not start <= stamp <= history.end or not math.isfinite(value):
+            continue
+        px = x + (stamp - start) * (width - 1) / seconds
+        py = y + (height - 1) * (1 - max(0, min(1, (value - low) / (high - low))))
+        if previous is not None and 0 <= stamp - previous[0] <= max(4, 3 * history.sample_interval):
+            draw.line((previous[1], previous[2], px, py), fill=color, width=stroke)
+        else:
+            draw.point((px, py), fill=color)
+        previous = stamp, px, py
+
+
+def _render_shared_style(background, elements, data: LcdData) -> Image.Image:
+    image = Image.new("RGB", (CANVAS, CANVAS), background)
+    draw = ImageDraw.Draw(image)
+    for kind, payload in elements:
+        if kind in ("rect", "ellipse"):
+            x, y, width, height, color, outline, stroke = payload
+            shape = draw.rectangle if kind == "rect" else draw.ellipse
+            shape((x, y, x + width - 1, y + height - 1), fill=color, outline=outline, width=stroke)
+            continue
+        if kind == "arc":
+            x, y, radius, thickness, start, degrees, source, low, high, color, track = payload
+            box = (x - radius, y - radius, x + radius, y + radius)
+            if source is None:
+                draw.arc(box, start, start + degrees, fill=color, width=thickness)
+            else:
+                draw.arc(box, start, start + degrees, fill=track, width=thickness)
+                fraction = _style_fraction(data, source, low, high)
+                if fraction:
+                    draw.arc(box, start, start + degrees * fraction, fill=color, width=thickness)
+            continue
+        if kind == "trace":
+            _draw_style_trace(draw, payload, data.metric_history)
+            continue
+        if kind == "bar":
+            x, y, width, height, segments, source, low, high, color, track = payload
+            fraction = _style_fraction(data, source, low, high)
+            if segments == 1:
+                radius = min(width, height) / 2
+                draw.rounded_rectangle(
+                    (x, y, x + width - 1, y + height - 1), radius=radius, fill=track
+                )
+                fill_width = round(width * fraction)
+                if fill_width:
+                    draw.rounded_rectangle(
+                        (x, y, x + fill_width - 1, y + height - 1),
+                        radius=min(fill_width, height) / 2, fill=color,
+                    )
+                continue
+            filled = round(segments * fraction)
+            gap = min(5, width // segments - 1)
+            for index in range(segments):
+                left = x + index * width // segments
+                right = x + (index + 1) * width // segments - gap - 1
+                draw.rectangle((left, y, right, y + height - 1), fill=color if index < filled else track)
+            continue
+        x, y, value, anchor, font_size, color, suffix, decimals = payload
+        if kind == "metric":
+            metric = getattr(data, value)
+            if suffix is None:
+                suffix = "°" if value.endswith("_temp") else "%" if value.endswith(("_load", "_duty")) else ""
+            value = _PLACEHOLDER if metric is None or not math.isfinite(metric) else f"{metric:.{decimals}f}{suffix}"
+        _draw_text_anchored(draw, (x, y), value, _font(font_size), color, anchor)
+    return image
 
 
 def render(style: str, data: LcdData) -> Image.Image:
@@ -754,6 +1186,23 @@ def render(style: str, data: LcdData) -> Image.Image:
     Unknown styles fall back to ``"liquid_ring"`` (logged), so a stale config
     value can never crash the engine's render loop.
     """
+    if style.startswith(lcd_styles.CUSTOM_PREFIX):
+        preset = lcd_styles.get_style(style)
+        if preset is not None:
+            _, kind, content = preset
+            if kind.startswith("#"):
+                return _render_shared_style(kind, content, data)
+            if content["layout"] is not None:
+                try:
+                    layout = _gpu_dial_layout_from_json(content["layout"])
+                except ValueError:
+                    return _render_liquid_ring(data)
+                return render_gpu_dial(data, layout)
+            if content["ring_color"] is not None:
+                data = replace(data, ring_color=tuple(bytes.fromhex(content["ring_color"][1:])))
+            return _RENDERERS[kind](data)
+        return _render_liquid_ring(data)
+
     renderer = _RENDERERS.get(style)
     if renderer is None:
         _LOGGER.warning("unknown LCD style %r; falling back to 'liquid_ring'", style)

@@ -150,7 +150,7 @@ def setup_single_instance(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="openkraken",
-        description="Linux clone of NZXT CAM for the NZXT Kraken 2024 Elite RGB.",
+        description="Linux monitoring and control for NZXT Kraken coolers.",
     )
     parser.add_argument(
         "--minimized",

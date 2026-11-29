@@ -3,7 +3,7 @@ Type=Application
 Version=1.0
 Name=OpenKraken
 GenericName=Liquid Cooler Control
-Comment=Monitor and control your NZXT Kraken 2024 Elite RGB liquid cooler
+Comment=Monitor and control your NZXT Kraken liquid cooler
 # Exec and Icon are rewritten to absolute paths by setup.sh when the entry is
 # installed into ~/.local/share/applications/. The placeholders below let the
 # file work as a template and remain valid (if unresolved) if launched in place.

@@ -35,6 +35,7 @@ from PyQt6.QtWidgets import (
 
 from openkraken.backend import curves
 from openkraken.config import ChannelConfig
+from openkraken.gui.edit_history import EditHistory
 from openkraken.gui.widgets.curve_editor import CurveEditor
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -133,6 +134,7 @@ class ChannelPanel(QGroupBox):
         self.fixed_spin = QSpinBox()
         self.fixed_spin.setRange(floor, 100)
         self.fixed_spin.setSuffix(" %")
+        self.fixed_spin.setKeyboardTracking(False)
         self.fixed_spin.setValue(max(floor, cfg.fixed_duty))
         self.fixed_slider.valueChanged.connect(self.fixed_spin.setValue)
         self.fixed_spin.valueChanged.connect(self.fixed_slider.setValue)
@@ -291,6 +293,13 @@ class CoolingPage(QWidget):
         panels.addWidget(self._pump_panel, stretch=1)
         panels.addWidget(self._fan_panel, stretch=1)
         root.addLayout(panels, stretch=1)
+        self.edit_history = EditHistory(self._snapshot_edits, self._restore_edits)
+        for panel in (self._pump_panel, self._fan_panel):
+            panel.profile_combo.currentIndexChanged.connect(self.edit_history.record)
+            panel.source_combo.currentIndexChanged.connect(self.edit_history.record)
+            panel.editor.curveChanged.connect(self.edit_history.record)
+            self.edit_history.watch_slider(panel.fixed_slider)
+            self.edit_history.watch_spin_shortcuts(panel.fixed_spin)
 
         footer = QLabel(_FOOTER_NOTE)
         footer.setWordWrap(True)
@@ -302,6 +311,16 @@ class CoolingPage(QWidget):
         except Exception:  # pragma: no cover - defensive against stub engines
             _LOGGER.exception("could not connect sample_ready signal")
 
+    def _snapshot_edits(self) -> tuple[ChannelConfig, ChannelConfig]:
+        return self._pump_panel.build_config(), self._fan_panel.build_config()
+
+    def _restore_edits(self, state: tuple[ChannelConfig, ChannelConfig]) -> None:
+        for panel, cfg in zip((self._pump_panel, self._fan_panel), state):
+            if panel.build_config() != cfg:
+                panel.load_config(cfg)
+                if panel.auto_apply.isChecked():
+                    panel._apply()
+
     def reload_from_config(self) -> None:
         """Reload both panels from the shared config.
 
@@ -312,6 +331,7 @@ class CoolingPage(QWidget):
         """
         self._pump_panel.load_config(self._config.pump)
         self._fan_panel.load_config(self._config.fan)
+        self.edit_history.reset()
 
     # ------------------------------------------------------------------ apply
     def _apply_channel(self, channel: str, cfg: ChannelConfig) -> None:

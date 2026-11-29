@@ -29,15 +29,15 @@ import logging
 import queue
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Deque
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from openkraken.backend import curves
-from openkraken.backend import lcd_render
+from openkraken.backend import lcd_render, lcd_styles
 from openkraken.backend import lighting_fx
-from openkraken.backend.device import DeviceStatus, KrakenDevice
+from openkraken.backend.device import DeviceStatus, KRAKEN_Z3_PRODUCT_ID, KrakenDevice
 from openkraken.config import AppConfig, ChannelConfig, LcdConfig, LightingChannelConfig, LightingConfig
 
 _LOGGER = logging.getLogger(__name__)
@@ -175,17 +175,7 @@ class HistoryBuffers:
     :meth:`series` while the engine thread calls :meth:`append`.
     """
 
-    METRICS = [
-        "liquid_temp",
-        "cpu_temp",
-        "gpu_temp",
-        "pump_rpm",
-        "fan_rpm",
-        "pump_duty",
-        "fan_duty",
-        "cpu_load",
-        "gpu_load",
-    ]
+    METRICS = sorted(lcd_styles.METRICS)
 
     def __init__(self, seconds: int, interval: float) -> None:
         self._lock = threading.Lock()
@@ -217,6 +207,12 @@ class HistoryBuffers:
             "fan_duty": status.fan_duty,
             "cpu_load": snap.cpu_load,
             "gpu_load": snap.gpu_load,
+            "cpu_freq_mhz": snap.cpu_freq_mhz,
+            "gpu_power_w": snap.gpu_power_w,
+            "ram_used_gb": snap.ram_used_gb,
+            "ram_total_gb": snap.ram_total_gb,
+            "gpu_vram_used_mb": snap.gpu_vram_used_mb,
+            "gpu_vram_total_mb": snap.gpu_vram_total_mb,
         }
         with self._lock:
             for metric, value in values.items():
@@ -231,6 +227,21 @@ class HistoryBuffers:
             if buf is None:
                 return []
             return list(buf)
+
+    def lcd_snapshot(self, style: str) -> lcd_render.LcdMetricHistory | None:
+        return self.metrics_snapshot(*lcd_styles.trace_requirements(lcd_styles.get_style(style)))
+
+    def metrics_snapshot(self, metrics: tuple[str, ...], seconds: int) -> lcd_render.LcdMetricHistory | None:
+        if not metrics:
+            return None
+        with self._lock:
+            now = time.time()
+            start = now - seconds
+            series = {
+                metric: [(stamp, value) for stamp, value in self._buffers[metric] if start <= stamp <= now]
+                for metric in metrics
+            }
+            return lcd_render.LcdMetricHistory(now, self._interval, series)
 
     def resize(self, seconds: int, interval: float) -> None:
         """Resize all buffers for a new ``seconds`` window / sample ``interval``.
@@ -395,6 +406,16 @@ class ControlEngine(QThread):
             ring_color=tuple(cfg.ring_color),
         )
         self._requests.put(lambda: self._do_apply_lcd(snapshot))
+
+    def apply_lcd_style(self, style: str, ring_color: tuple[int, int, int]) -> None:
+        """Refresh the sensor screen on the next tick without changing other settings."""
+        self._requests.put(lambda: self._do_apply_lcd_style(style, ring_color))
+
+    def _do_apply_lcd_style(self, style: str, ring_color: tuple[int, int, int]) -> None:
+        if self._lcd_cfg.mode != "sensors":
+            return
+        self._lcd_cfg = replace(self._lcd_cfg, sensor_style=style, ring_color=ring_color)
+        self._last_lcd_push = 0.0
 
     def clear_lcd_media(self) -> None:
         """Request erasure of the media stored in the cooler's LCD memory.
@@ -576,7 +597,7 @@ class ControlEngine(QThread):
         """Attempt reconnection at most every :data:`_RECONNECT_INTERVAL` seconds.
 
         Emits :data:`connection_changed` only on a connection-state transition, and
-        re-applies the current channel + LCD configs after a successful reconnect.
+        re-applies saved settings after reconnect when apply_on_start is enabled.
         """
         if self._device.is_connected:
             return
@@ -588,8 +609,8 @@ class ControlEngine(QThread):
         if self._device.connect():
             _LOGGER.info("device reconnected")
             self._emit_connection(True)
-            # Re-apply everything so the firmware/LCD reflect the desired state.
-            self._apply_all_configs()
+            if self._config.apply_on_start:
+                self._apply_all_configs()
         else:
             # Still down; ensure GUI knows (first time only, handled by transition).
             self._emit_connection(False)
@@ -818,6 +839,15 @@ class ControlEngine(QThread):
             cpu_vendor=self._sensors.cpu_vendor,
             gpu_vendor=self._sensors.gpu_vendor,
             ring_color=tuple(self._lcd_cfg.ring_color),
+            metric_history=self.history.lcd_snapshot(self._lcd_cfg.sensor_style),
+            pump_duty=status.pump_duty,
+            fan_duty=status.fan_duty,
+            cpu_freq_mhz=snap.cpu_freq_mhz,
+            gpu_power_w=snap.gpu_power_w,
+            ram_used_gb=snap.ram_used_gb,
+            ram_total_gb=snap.ram_total_gb,
+            gpu_vram_used_mb=snap.gpu_vram_used_mb,
+            gpu_vram_total_mb=snap.gpu_vram_total_mb,
         )
         try:
             path = lcd_render.render_to_file(self._lcd_cfg.sensor_style, data)
@@ -855,10 +885,11 @@ class ControlEngine(QThread):
         # default — this keeps the app's lighting when switching to the firmware
         # liquid screen (item: "keep the lighting settings, don't reset").
         if now < self._lighting_reassert_until:
-            for channel, state in self._lighting.items():
-                self._write_lighting_frame(channel, state, now)
+            for channel in self._device.lighting_channels:
+                self._write_lighting_frame(channel, self._lighting[channel], now)
             return
-        for channel, state in self._lighting.items():
+        for channel in self._device.lighting_channels:
+            state = self._lighting[channel]
             if not state.animated:
                 continue
             if now - state.last_write < self._lighting_write_interval():
@@ -895,8 +926,10 @@ class ControlEngine(QThread):
         if not self._lighting_cfg.enabled or not self._device.is_connected:
             return
         now = time.monotonic()
-        for channel, state in self._lighting.items():
-            self._write_lighting_frame(channel, state, now)
+        if self._device.product_id == KRAKEN_Z3_PRODUCT_ID:
+            return
+        for channel in self._device.lighting_channels:
+            self._write_lighting_frame(channel, self._lighting[channel], now)
         # Keep re-asserting for a few seconds: the firmware can repaint the ring
         # to its default shortly after an LCD content/mode change (esp. the
         # switch to the firmware liquid screen).
@@ -912,6 +945,8 @@ class ControlEngine(QThread):
         resulting disconnect transition, mirroring the other loop steps.
         """
         led_count = self._lighting_led_count(channel)
+        if led_count == 0:
+            return False
         # ``lighting_fx.frame`` takes no speed argument: it advances effects on a
         # "normal"-speed time axis.  We encode the per-channel speed by warping the
         # elapsed time so a "fast" channel advances its phase proportionally faster
@@ -948,7 +983,7 @@ class ControlEngine(QThread):
         info = getattr(self._device, "lighting_info", None)
         if info is not None:
             count = info.led_counts.get(channel)
-            if isinstance(count, int) and count > 0:
+            if isinstance(count, int) and count >= 0:
                 return count
         return _LIGHTING_FALLBACK_LEDS.get(channel, 16)
 
@@ -1063,7 +1098,6 @@ class ControlEngine(QThread):
         """
         previous_mode = self._lcd_cfg.mode
         self._lcd_cfg = cfg
-        self._config.lcd = cfg
         # Which upload path streamed sensor frames take (ring vs full static).
         self._device.lcd_stream_mode = cfg.sensor_stream
 
@@ -1185,8 +1219,10 @@ class ControlEngine(QThread):
         self._config.lighting = cfg
 
         now = time.monotonic()
+        external_only = self._device.product_id == KRAKEN_Z3_PRODUCT_ID
+        sync = cfg.sync and not external_only
         for channel in _LIGHTING_CHANNELS:
-            source = cfg.ring if cfg.sync else getattr(cfg, channel)
+            source = cfg.ring if sync else getattr(cfg, channel)
             self._load_lighting_state(channel, source, now)
 
         if not cfg.enabled:
@@ -1205,14 +1241,15 @@ class ControlEngine(QThread):
         # streamed by the loop; static channels are done after this single write).
         details: list[str] = []
         all_ok = True
-        for channel in _LIGHTING_CHANNELS:
+        for channel in self._device.lighting_channels:
             state = self._lighting[channel]
             ok = self._write_lighting_frame(channel, state, now)
             all_ok = all_ok and ok
-            details.append(f"{channel}: {state.mode}")
+            label = "External RGB" if external_only else channel
+            details.append(f"{label}: {state.mode}")
 
         detail = ", ".join(details)
-        if cfg.sync:
+        if sync:
             detail = f"sync {self._lighting['ring'].mode} ({detail})"
         self._emit_apply_result("lighting", detail, all_ok)
 

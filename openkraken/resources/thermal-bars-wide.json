@@ -1,0 +1,115 @@
+{
+  "version": 1,
+  "name": "Thermal bars · Wide",
+  "background": "#0b121a",
+  "elements": [
+    {
+      "kind": "text",
+      "text": "CPU",
+      "x": 128,
+      "y": 138,
+      "size": 34,
+      "anchor": "lm",
+      "color": "#77d7ff"
+    },
+    {
+      "kind": "metric",
+      "source": "cpu_temp",
+      "x": 512,
+      "y": 145,
+      "size": 80,
+      "anchor": "rm",
+      "color": "#eef3f8"
+    },
+    {
+      "x": 128,
+      "y": 173,
+      "anchor": "lm",
+      "size": 29,
+      "color": "#a6b3c1",
+      "kind": "metric",
+      "source": "cpu_load"
+    },
+    {
+      "kind": "bar",
+      "source": "cpu_load",
+      "x": 128,
+      "y": 203,
+      "width": 384,
+      "height": 17,
+      "color": "#77d7ff",
+      "track": "#25303c",
+      "min": 0,
+      "max": 100
+    },
+    {
+      "kind": "text",
+      "text": "GPU",
+      "x": 128,
+      "y": 306,
+      "size": 34,
+      "anchor": "lm",
+      "color": "#b6a0ff"
+    },
+    {
+      "kind": "metric",
+      "source": "gpu_temp",
+      "x": 512,
+      "y": 313,
+      "size": 80,
+      "anchor": "rm",
+      "color": "#eef3f8"
+    },
+    {
+      "x": 128,
+      "y": 341,
+      "anchor": "lm",
+      "size": 29,
+      "color": "#a6b3c1",
+      "kind": "metric",
+      "source": "gpu_load"
+    },
+    {
+      "kind": "bar",
+      "source": "gpu_load",
+      "x": 128,
+      "y": 371,
+      "width": 384,
+      "height": 17,
+      "color": "#b6a0ff",
+      "track": "#25303c",
+      "min": 0,
+      "max": 100
+    },
+    {
+      "kind": "text",
+      "text": "LIQUID",
+      "x": 128,
+      "y": 470,
+      "size": 34,
+      "anchor": "lm",
+      "color": "#75e4bc"
+    },
+    {
+      "kind": "metric",
+      "source": "liquid_temp",
+      "x": 512,
+      "y": 477,
+      "size": 80,
+      "anchor": "rm",
+      "color": "#eef3f8"
+    },
+    {
+      "kind": "bar",
+      "source": "liquid_temp",
+      "x": 128,
+      "y": 539,
+      "width": 384,
+      "height": 17,
+      "color": "#75e4bc",
+      "track": "#25303c",
+      "min": 20,
+      "max": 60
+    }
+  ]
+}

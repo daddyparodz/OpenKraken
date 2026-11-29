@@ -569,6 +569,8 @@ class _FakeLightingDevice:
         from openkraken.backend.device import LightingInfo
 
         self.is_connected = True
+        self.product_id = 0x3012
+        self.lighting_channels = ("ring", "fans")
         self.lighting_info = LightingInfo(
             channel_count=2,
             accessories={"ring": [0x1E], "fans": [0x17, 0x18]},
