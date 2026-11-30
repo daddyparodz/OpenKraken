@@ -71,3 +71,35 @@ def test_z3_lcd_reply_check_leaves_non_lcd_exchanges_alone():
 
     assert driver._write_then_read([0x74, 0x01]) == reply
     driver._read_until_first_match.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [1, 4])
+def test_z3_waits_for_transfer_completion_before_display_switch(status):
+    events = []
+
+    class Driver:
+        def _write(self, command):
+            events.append(("write", tuple(command)))
+
+        def _write_then_read(self, command):
+            self._write(command)
+            return [command[0] + 1, command[1]] + [0] * 12 + [1]
+
+        def _read_until_first_match(self, parsers):
+            events.append(("completion", status))
+            return parsers[b"\x37\x02"]([0x37, 0x02] + [0] * 12 + [status])
+
+        def _switch_bucket(self, bucket, mode=4):
+            events.append(("display", bucket))
+            return True
+
+    driver = Driver()
+    KrakenDevice()._install_z3_lcd_reply_check(driver)
+    driver._write([0x36, 0x02])
+    if status == 1:
+        assert driver._switch_bucket(2)
+        assert events[-2:] == [("completion", 1), ("display", 2)]
+    else:
+        with pytest.raises(AssertionError, match="completion rejected"):
+            driver._switch_bucket(2)
+        assert all(event[0] != "display" for event in events)

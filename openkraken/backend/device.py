@@ -452,9 +452,14 @@ class KrakenDevice:
             (0x38, 0x01): b"\x39\x01",
         }
 
+        transfer_end_pending = False
+
         def checked_exchange(command):
+            nonlocal transfer_end_pending
             expected = replies.get(tuple(command[:2]))
             reply = exchange(command)
+            if tuple(command[:2]) == (0x36, 0x02):
+                transfer_end_pending = False
             if expected is None or (len(reply) >= 15 and bytes(reply[:2]) == expected):
                 return reply
             received = bytes(reply[:2])
@@ -473,6 +478,31 @@ class KrakenDevice:
             return reply
 
         dev._write_then_read = checked_exchange
+        if hasattr(dev, "_write") and hasattr(dev, "_switch_bucket"):
+            write = dev._write
+            switch = dev._switch_bucket
+            transfer_end_pending = False
+
+            def tracked_write(command):
+                nonlocal transfer_end_pending
+                result = write(command)
+                if tuple(command[:2]) == (0x36, 0x02):
+                    transfer_end_pending = True
+                return result
+
+            def completed_switch(bucket_index, mode=0x4):
+                nonlocal transfer_end_pending
+                if transfer_end_pending:
+                    # The stock static uploader ends the transfer with a write
+                    # only. Await its completion before submitting display mode.
+                    reply = dev._read_until_first_match({b"\x37\x02": lambda msg: msg})
+                    transfer_end_pending = False
+                    if len(reply) < 15 or reply[14] != 1:
+                        raise AssertionError("Kraken Z LCD transfer completion rejected")
+                return switch(bucket_index, mode)
+
+            dev._write = tracked_write
+            dev._switch_bucket = completed_switch
         dev._ok_lcd_reply_check_installed = True
 
     def _install_lcd_switch_guard(self, dev: Any) -> None:
