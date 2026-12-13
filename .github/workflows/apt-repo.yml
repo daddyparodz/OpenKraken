@@ -31,7 +31,9 @@ concurrency:
 
 jobs:
   publish:
-    runs-on: ubuntu-24.04
+    if: ${{ false }}
+    runs-on: [self-hosted, Linux, X64]
+    container: ubuntu:24.04
     steps:
       - uses: actions/checkout@v4
 
