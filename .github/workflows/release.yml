@@ -11,7 +11,9 @@ permissions:
 
 jobs:
   build-deb:
-    runs-on: ubuntu-latest
+    if: ${{ false }}
+    runs-on: [self-hosted, Linux, X64]
+    container: ubuntu:24.04
     steps:
       - name: Check out the tag
         uses: actions/checkout@v4
@@ -44,6 +46,7 @@ jobs:
   # silently never fire for tag-driven releases (a lesson learned in Clippy —
   # four versions shipped there without the index being rebuilt).
   apt:
+    if: ${{ false }}
     needs: build-deb
     permissions:
       contents: write
